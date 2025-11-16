@@ -95,20 +95,17 @@ export default function VideoPlayer({
     try {
       await context.requestSession();
 
-      // Use the original stream URL (not proxied) for Chromecast
       const mediaInfo = new (window as any).chrome.cast.media.MediaInfo(
         originalStreamUrl,
         "application/x-mpegURL",
       );
 
-      // Add metadata for better display on Chromecast
       mediaInfo.metadata = new (
         window as any
       ).chrome.cast.media.GenericMediaMetadata();
       mediaInfo.metadata.title = "Live Stream";
       mediaInfo.metadata.subtitle = "MBC1";
 
-      // Stream type: LIVE
       mediaInfo.streamType = (window as any).chrome.cast.media.StreamType.LIVE;
 
       const request = new (window as any).chrome.cast.media.LoadRequest(
@@ -127,7 +124,7 @@ export default function VideoPlayer({
     }
   };
 
-  // --- Initialize HLS ---
+  // --- Initialize HLS with optimized settings ---
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -149,19 +146,67 @@ export default function VideoPlayer({
       }
 
       if (Hls.isSupported()) {
-        const hls = new Hls({ enableWorker: true, liveSyncDurationCount: 3 });
+        const hls = new Hls({
+          debug: false,
+          enableWorker: true,
+          lowLatencyMode: true,
+          backBufferLength: 90,
+
+          // Aggressive live sync for minimal lag
+          liveSyncDurationCount: 3,
+          liveMaxLatencyDurationCount: 10,
+          liveDurationInfinity: true,
+          highBufferWatchdogPeriod: 2,
+
+          // Network settings
+          maxBufferLength: 30,
+          maxMaxBufferLength: 60,
+          maxBufferSize: 60 * 1000 * 1000,
+          maxBufferHole: 0.5,
+
+          // Fragment loading
+          maxLoadingDelay: 4,
+          manifestLoadingTimeOut: 10000,
+          manifestLoadingMaxRetry: 2,
+          levelLoadingTimeOut: 10000,
+          levelLoadingMaxRetry: 2,
+          fragLoadingTimeOut: 20000,
+          fragLoadingMaxRetry: 3,
+
+          // Start from live edge
+          startPosition: -1,
+        });
+
         hlsRef.current = hls;
         hls.loadSource(src);
         hls.attachMedia(video);
+
         hls.on(Hls.Events.MANIFEST_PARSED, () => {
           setIsLoading(false);
+          // Start at live edge
+          hls.startLoad(-1);
           video.play().catch(() => {});
         });
+
         hls.on(Hls.Events.ERROR, (event, data) => {
+          console.error("HLS error:", data);
+
           if (data.fatal) {
-            console.error("HLS error:", data);
-            setError("Failed to load stream");
-            setIsLoading(false);
+            switch (data.type) {
+              case Hls.ErrorTypes.NETWORK_ERROR:
+                console.log("Network error, attempting recovery...");
+                hls.startLoad();
+                break;
+              case Hls.ErrorTypes.MEDIA_ERROR:
+                console.log("Media error, attempting recovery...");
+                hls.recoverMediaError();
+                break;
+              default:
+                setError("Fatal error: " + data.type);
+                setIsLoading(false);
+                hls.destroy();
+                break;
+            }
           }
         });
       } else {
@@ -177,13 +222,26 @@ export default function VideoPlayer({
     };
   }, [src]);
 
-  // --- Always stay live ---
+  // --- Keep at live edge ---
   useEffect(() => {
     const interval = setInterval(() => {
       const video = videoRef.current;
-      if (!video) return;
-      if (!video.paused && video.duration) video.currentTime = video.duration;
-    }, 2000); // jump to live every 2s
+      const hls = hlsRef.current;
+
+      if (!video || !hls) return;
+
+      // Check if we're falling behind live
+      if (video.duration && !video.paused) {
+        const lag = video.duration - video.currentTime;
+
+        // If more than 10 seconds behind, jump to live
+        if (lag > 10) {
+          console.log(`Lag detected: ${lag.toFixed(2)}s, jumping to live`);
+          video.currentTime = video.duration;
+        }
+      }
+    }, 3000);
+
     return () => clearInterval(interval);
   }, []);
 

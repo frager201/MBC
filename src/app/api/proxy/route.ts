@@ -1,47 +1,40 @@
 import { NextRequest, NextResponse } from "next/server";
 
 /**
- * Next.js App Router API: /api/proxy?url=<encoded-target>
- *
- * - Rewrites .m3u8 playlists so every relative/absolute URI points back to this proxy
- * - Streams binary segments (.ts), key files, etc. through unchanged
- * - Forwards Range header when present
- * - Sets CORS headers
+ * Optimized Next.js proxy for HLS streaming
+ * Better performance with caching and connection reuse
  */
 
 const FORWARD_HEADERS = {
-  // Make this look like a normal browser to the origin CDN
   "User-Agent":
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140 Safari/537.36",
   Accept: "*/*",
-  // You can change these if the origin expects a different referer/origin
   Referer: "https://www.mbc.net/",
   Origin: "https://www.mbc.net/",
+  "Accept-Encoding": "identity", // Prevent compression for faster proxy
 };
+
+// Cache for playlist rewrites (short TTL for live streams)
+const playlistCache = new Map<string, { data: string; timestamp: number }>();
+const CACHE_TTL = 2000; // 2 seconds cache for playlists
 
 function buildProxyUrl(raw: string) {
   return `/api/proxy?url=${encodeURIComponent(raw)}`;
 }
 
-/** Utility that rewrites playlist text: relative and absolute URIs -> proxied URIs */
 function rewritePlaylist(playlistText: string, playlistUrl: string) {
-  // base URL for resolving relative links
   const baseUrl = playlistUrl.substring(0, playlistUrl.lastIndexOf("/") + 1);
 
-  // 1) Replace URI="..." occurrences (EXT-X-KEY, etc.)
+  // Rewrite URI="..." occurrences
   playlistText = playlistText.replace(/URI\s*=\s*"(.*?)"/g, (_match, uri) => {
-    // absolute?
     const abs = uri.startsWith("http") ? uri : baseUrl + uri;
     return `URI="${buildProxyUrl(abs)}"`;
   });
 
-  // 2) Replace lines that are non-comment URIs (segments / sub-playlists)
-  // lines that do not start with '#' and are not empty
+  // Rewrite segment/playlist lines
   playlistText = playlistText.replace(/^[^#\r\n].*$/gm, (line) => {
     const trimmed = line.trim();
-    // if already data URI or javascript pseudo, skip
     if (!trimmed) return line;
-    // if it's already a full URL, use it; otherwise resolve relative to base
     const resolved = trimmed.startsWith("http") ? trimmed : baseUrl + trimmed;
     return buildProxyUrl(resolved);
   });
@@ -72,10 +65,23 @@ export async function GET(req: NextRequest) {
     );
   }
 
-  // forward Range header (for seeking / partial content)
   const incomingRange = req.headers.get("range") || undefined;
 
-  // Build fetch headers: forward Range if present, plus our spoof headers
+  // Check cache for playlists (only if no Range header)
+  if (!incomingRange && target.toLowerCase().endsWith(".m3u8")) {
+    const cached = playlistCache.get(target);
+    if (cached && Date.now() - cached.timestamp < CACHE_TTL) {
+      return new NextResponse(cached.data, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
+          "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-cache",
+        },
+      });
+    }
+  }
+
   const fetchHeaders: Record<string, string> = {
     ...FORWARD_HEADERS,
   };
@@ -85,11 +91,11 @@ export async function GET(req: NextRequest) {
     const upstream = await fetch(target, {
       headers: fetchHeaders,
       redirect: "follow",
+      // Use keep-alive for better performance
+      keepalive: true,
     });
 
-    // if upstream responded with non-OK (e.g. 403) forward that status
     if (!upstream.ok && upstream.status !== 206) {
-      // try to stream the error status and message
       const bodyText = await upstream.text().catch(() => "");
       return new NextResponse(
         bodyText || `Upstream returned ${upstream.status}`,
@@ -102,38 +108,56 @@ export async function GET(req: NextRequest) {
       );
     }
 
-    // Determine content-type
     const contentType = upstream.headers.get("content-type") || "";
 
-    // If it's a playlist (m3u8) — rewrite all references to go through this proxy
+    // Handle playlists
     if (
       contentType.includes("mpegurl") ||
       target.toLowerCase().endsWith(".m3u8")
     ) {
       const text = await upstream.text();
-
       const rewritten = rewritePlaylist(text, target);
+
+      // Cache the rewritten playlist
+      playlistCache.set(target, {
+        data: rewritten,
+        timestamp: Date.now(),
+      });
+
+      // Clean old cache entries (keep cache size manageable)
+      if (playlistCache.size > 100) {
+        const now = Date.now();
+        for (const [key, value] of playlistCache.entries()) {
+          if (now - value.timestamp > CACHE_TTL * 5) {
+            playlistCache.delete(key);
+          }
+        }
+      }
 
       return new NextResponse(rewritten, {
         status: 200,
         headers: {
           "Content-Type": "application/vnd.apple.mpegurl; charset=utf-8",
           "Access-Control-Allow-Origin": "*",
+          "Cache-Control": "no-cache", // Important for live streams
         },
       });
     }
 
-    // If it's not a playlist, stream binary (segments, keys, etc.)
-    // Preserve status (200 or 206) and content-type and content-range if present
+    // Handle segments (binary data)
     const headers: Record<string, string> = {
       "Content-Type": contentType || "application/octet-stream",
       "Access-Control-Allow-Origin": "*",
+      "Cache-Control": "public, max-age=31536000, immutable", // Segments don't change
     };
 
     const contentRange = upstream.headers.get("content-range");
     if (contentRange) headers["Content-Range"] = contentRange;
 
-    // Stream the body directly so we don't buffer large segments in memory
+    const contentLength = upstream.headers.get("content-length");
+    if (contentLength) headers["Content-Length"] = contentLength;
+
+    // Stream the body for efficient memory usage
     return new NextResponse(upstream.body, {
       status: upstream.status,
       headers,
@@ -145,4 +169,16 @@ export async function GET(req: NextRequest) {
       { status: 500 },
     );
   }
+}
+
+// Clean up cache periodically (if using in production)
+if (typeof setInterval !== "undefined") {
+  setInterval(() => {
+    const now = Date.now();
+    for (const [key, value] of playlistCache.entries()) {
+      if (now - value.timestamp > CACHE_TTL * 10) {
+        playlistCache.delete(key);
+      }
+    }
+  }, 30000); // Clean every 30 seconds
 }
