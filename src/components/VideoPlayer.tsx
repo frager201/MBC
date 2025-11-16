@@ -4,8 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import Hls from "hls.js";
 import { Cast } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { Slider } from "@/components/ui/slider";
-import { Play, Pause, Volume2, VolumeX, Maximize, Loader2 } from "lucide-react";
+import { Volume2, VolumeX, Maximize, Loader2 } from "lucide-react";
 import { Alert, AlertDescription } from "@/components/ui/alert";
 import { cn } from "@/lib/utils";
 
@@ -24,21 +23,18 @@ export default function VideoPlayer({
   const containerRef = useRef<HTMLDivElement | null>(null);
   const hlsRef = useRef<Hls | null>(null);
 
-  const [isPlaying, setIsPlaying] = useState(false);
   const [volume, setVolume] = useState(1);
   const [isMuted, setIsMuted] = useState(false);
-  const [currentTime, setCurrentTime] = useState(0);
-  const [duration, setDuration] = useState(0);
   const [isLoading, setIsLoading] = useState(true);
   const [error, setError] = useState<string | null>(null);
-  const [showControls, setShowControls] = useState(true);
-  const controlsTimeoutRef = useRef<number | undefined>(undefined);
-
-  // CASTING STATE
   const [isCasting, setIsCasting] = useState(false);
   const [castDeviceName, setCastDeviceName] = useState("");
 
-  // Load Google Cast SDK
+  // Original stream URL for Chromecast
+  const originalStreamUrl =
+    "https://mbc1-enc.edgenextcdn.net/out/v1/0965e4d7deae49179172426cbfb3bc5e/index.m3u8";
+
+  // --- Load Chromecast SDK ---
   useEffect(() => {
     const script = document.createElement("script");
     script.src =
@@ -48,7 +44,6 @@ export default function VideoPlayer({
 
     (window as any).__onGCastApiAvailable = (available: boolean) => {
       if (!available) return;
-
       const context = (window as any).cast.framework.CastContext.getInstance();
       context.setOptions({
         receiverApplicationId: (window as any).chrome.cast.media
@@ -57,7 +52,6 @@ export default function VideoPlayer({
           .ORIGIN_SCOPED,
       });
 
-      // Detect changes (casting started/stopped)
       context.addEventListener(
         (window as any).cast.framework.CastContextEventType
           .SESSION_STATE_CHANGED,
@@ -82,35 +76,58 @@ export default function VideoPlayer({
     };
 
     return () => {
-      document.body.removeChild(script);
+      if (document.body.contains(script)) {
+        document.body.removeChild(script);
+      }
     };
   }, []);
 
-  // Cast Button Handler
-  const handleCast = () => {
+  const handleCast = async () => {
     const cast = (window as any).cast;
-    if (!cast || !cast.framework) return alert("Chromecast not available");
+    if (!cast || !cast.framework) {
+      alert(
+        "Chromecast not available. Make sure you're using Chrome or Edge browser.",
+      );
+      return;
+    }
 
     const context = cast.framework.CastContext.getInstance();
+    try {
+      await context.requestSession();
 
-    context
-      .requestSession()
-      .then(() => {
-        const mediaInfo = new (window as any).chrome.cast.media.MediaInfo(
-          src,
-          "application/x-mpegURL",
-        );
+      // Use the original stream URL (not proxied) for Chromecast
+      const mediaInfo = new (window as any).chrome.cast.media.MediaInfo(
+        originalStreamUrl,
+        "application/x-mpegURL",
+      );
 
-        const request = new (window as any).chrome.cast.media.LoadRequest(
-          mediaInfo,
-        );
+      // Add metadata for better display on Chromecast
+      mediaInfo.metadata = new (
+        window as any
+      ).chrome.cast.media.GenericMediaMetadata();
+      mediaInfo.metadata.title = "Live Stream";
+      mediaInfo.metadata.subtitle = "MBC1";
 
-        context.getCurrentSession().loadMedia(request);
-      })
-      .catch((err: any) => console.error("Cast error:", err));
+      // Stream type: LIVE
+      mediaInfo.streamType = (window as any).chrome.cast.media.StreamType.LIVE;
+
+      const request = new (window as any).chrome.cast.media.LoadRequest(
+        mediaInfo,
+      );
+      request.autoplay = true;
+      request.currentTime = 0;
+
+      const session = context.getCurrentSession();
+      await session.loadMedia(request);
+
+      console.log("Successfully casting to:", castDeviceName);
+    } catch (err) {
+      console.error("Cast error:", err);
+      alert("Failed to cast: " + (err as Error).message);
+    }
   };
 
-  // Initialize HLS or native playback
+  // --- Initialize HLS ---
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -123,86 +140,52 @@ export default function VideoPlayer({
       hlsRef.current = null;
     }
 
-    if (video.canPlayType("application/vnd.apple.mpegurl")) {
-      video.src = src;
-      video.addEventListener("loadedmetadata", () => setIsLoading(false));
-      video.addEventListener("error", () => {
-        setError("Failed to load stream");
-        setIsLoading(false);
-      });
-
-      video.play().catch(() => {});
-      return;
-    }
-
-    if (Hls.isSupported()) {
-      const hls = new Hls({
-        enableWorker: true,
-        xhrSetup(xhr) {
-          xhr.withCredentials = false;
-        },
-      });
-
-      hlsRef.current = hls;
-
-      hls.on(Hls.Events.ERROR, (event, data) => {
-        console.error(data);
-        if (data.fatal) setError("Stream failed");
-      });
-
-      hls.loadSource(src);
-      hls.attachMedia(video);
-
-      hls.on(Hls.Events.MANIFEST_PARSED, () => {
-        setIsLoading(false);
+    const attachHls = () => {
+      if (video.canPlayType("application/vnd.apple.mpegurl")) {
+        video.src = src;
+        video.addEventListener("loadedmetadata", () => setIsLoading(false));
         video.play().catch(() => {});
-      });
+        return;
+      }
 
-      return () => hls.destroy();
-    }
+      if (Hls.isSupported()) {
+        const hls = new Hls({ enableWorker: true, liveSyncDurationCount: 3 });
+        hlsRef.current = hls;
+        hls.loadSource(src);
+        hls.attachMedia(video);
+        hls.on(Hls.Events.MANIFEST_PARSED, () => {
+          setIsLoading(false);
+          video.play().catch(() => {});
+        });
+        hls.on(Hls.Events.ERROR, (event, data) => {
+          if (data.fatal) {
+            console.error("HLS error:", data);
+            setError("Failed to load stream");
+            setIsLoading(false);
+          }
+        });
+      } else {
+        setError("HLS unsupported in this browser");
+        setIsLoading(false);
+      }
+    };
 
-    setError("HLS unsupported in this browser");
-    setIsLoading(false);
-  }, [src]);
-
-  // Video event listeners
-  useEffect(() => {
-    const v = videoRef.current;
-    if (!v) return;
-
-    const updateTime = () => setCurrentTime(v.currentTime);
-    const updateDuration = () => setDuration(v.duration || 0);
-
-    v.addEventListener("timeupdate", updateTime);
-    v.addEventListener("durationchange", updateDuration);
+    attachHls();
 
     return () => {
-      v.removeEventListener("timeupdate", updateTime);
-      v.removeEventListener("durationchange", updateDuration);
+      hlsRef.current?.destroy();
     };
+  }, [src]);
+
+  // --- Always stay live ---
+  useEffect(() => {
+    const interval = setInterval(() => {
+      const video = videoRef.current;
+      if (!video) return;
+      if (!video.paused && video.duration) video.currentTime = video.duration;
+    }, 2000); // jump to live every 2s
+    return () => clearInterval(interval);
   }, []);
-
-  // Controls auto-hide
-  const handleMouseMove = () => {
-    setShowControls(true);
-    if (controlsTimeoutRef.current) clearTimeout(controlsTimeoutRef.current);
-    controlsTimeoutRef.current = window.setTimeout(() => {
-      if (isPlaying) setShowControls(false);
-    }, 3000);
-  };
-
-  const formatTime = (t: number) => {
-    if (!t || !isFinite(t)) return "0:00";
-    const m = Math.floor(t / 60);
-    const s = Math.floor(t % 60);
-    return `${m}:${s.toString().padStart(2, "0")}`;
-  };
-
-  const togglePlay = () => {
-    const v = videoRef.current;
-    if (!v) return;
-    v.paused ? v.play() : v.pause();
-  };
 
   return (
     <div className={cn("relative w-full max-w-5xl mx-auto", className)}>
@@ -211,7 +194,6 @@ export default function VideoPlayer({
           Casting to <b>{castDeviceName}</b>
         </div>
       )}
-
       {error && (
         <Alert variant="destructive" className="mb-4">
           <AlertDescription>{error}</AlertDescription>
@@ -221,15 +203,13 @@ export default function VideoPlayer({
       <div
         ref={containerRef}
         className="relative bg-black rounded-lg overflow-hidden shadow-2xl aspect-video"
-        onMouseMove={handleMouseMove}
-        onMouseLeave={() => isPlaying && setShowControls(false)}
       >
         <video
           ref={videoRef}
           className="w-full h-full"
           autoPlay
           playsInline
-          onClick={togglePlay}
+          muted={isMuted}
         />
 
         {isLoading && (
@@ -238,112 +218,69 @@ export default function VideoPlayer({
           </div>
         )}
 
-        {/* bottom controls */}
-        <div
-          className={cn(
-            "absolute bottom-0 left-0 right-0 bg-gradient-to-t from-black/90 via-black/60 to-transparent p-6 transition-opacity duration-300",
-            showControls ? "opacity-100" : "opacity-0",
-          )}
-        >
-          <div className="space-y-4">
-            <Slider
-              value={[currentTime]}
-              max={duration || 100}
-              step={0.1}
-              onValueChange={(x) => {
+        <div className="absolute bottom-0 left-0 right-0 p-4 flex items-center justify-between bg-black/50">
+          <div className="flex items-center gap-3">
+            <Button
+              size="icon"
+              variant="ghost"
+              className="text-white hover:bg-white/20"
+              onClick={() => {
                 const v = videoRef.current;
-                if (v) v.currentTime = x[0];
-                setCurrentTime(x[0]);
+                if (!v) return;
+                v.muted = !v.muted;
+                setIsMuted(v.muted);
               }}
+            >
+              {isMuted ? (
+                <VolumeX className="w-5 h-5" />
+              ) : (
+                <Volume2 className="w-5 h-5" />
+              )}
+            </Button>
+
+            <input
+              type="range"
+              min={0}
+              max={1}
+              step={0.01}
+              value={isMuted ? 0 : volume}
+              onChange={(e) => {
+                const v = videoRef.current;
+                if (!v) return;
+                const val = parseFloat(e.target.value);
+                v.volume = val;
+                setVolume(val);
+                setIsMuted(val === 0);
+              }}
+              className="w-24"
             />
+          </div>
 
-            <div className="flex items-center justify-between">
-              <div className="flex items-center gap-3">
-                {/* play / pause */}
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="text-white hover:bg-white/20"
-                  onClick={togglePlay}
-                >
-                  {isPlaying ? (
-                    <Pause className="w-5 h-5" />
-                  ) : (
-                    <Play className="w-5 h-5" />
-                  )}
-                </Button>
+          <div className="flex items-center gap-2">
+            <Button
+              size="icon"
+              variant="ghost"
+              className="text-white hover:bg-white/20"
+              onClick={handleCast}
+              title="Cast to TV"
+            >
+              <Cast className="w-5 h-5" />
+            </Button>
 
-                {/* volume */}
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="text-white hover:bg-white/20"
-                  onClick={() => {
-                    const v = videoRef.current;
-                    if (!v) return;
-                    v.muted = !v.muted;
-                    setIsMuted(v.muted);
-                  }}
-                >
-                  {isMuted ? (
-                    <VolumeX className="w-5 h-5" />
-                  ) : (
-                    <Volume2 className="w-5 h-5" />
-                  )}
-                </Button>
-
-                <Slider
-                  value={[isMuted ? 0 : volume]}
-                  max={1}
-                  step={0.01}
-                  className="w-24"
-                  onValueChange={(x) => {
-                    const v = videoRef.current;
-                    if (!v) return;
-
-                    const newVol = x[0];
-                    v.volume = newVol;
-                    setVolume(newVol);
-                    setIsMuted(newVol === 0);
-                  }}
-                />
-
-                <span className="text-white text-sm font-medium">
-                  {formatTime(currentTime)} / {formatTime(duration)}
-                </span>
-              </div>
-
-              {/* CAST + FULLSCREEN */}
-              <div className="flex items-center gap-2">
-                {/* Chromecast button */}
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="text-white hover:bg-white/20"
-                  onClick={handleCast}
-                >
-                  <Cast className="w-5 h-5" />
-                </Button>
-
-                {/* fullscreen */}
-                <Button
-                  size="icon"
-                  variant="ghost"
-                  className="text-white hover:bg-white/20"
-                  onClick={() => {
-                    if (!containerRef.current) return;
-
-                    if (!document.fullscreenElement) {
-                      containerRef.current.requestFullscreen();
-                    } else {
-                      document.exitFullscreen();
-                    }
-                  }}
-                >
-                  <Maximize className="w-5 h-5" />
-                </Button>
-              </div>
-            </div>
+            <Button
+              size="icon"
+              variant="ghost"
+              className="text-white hover:bg-white/20"
+              onClick={() => {
+                if (!containerRef.current) return;
+                if (!document.fullscreenElement)
+                  containerRef.current.requestFullscreen();
+                else document.exitFullscreen();
+              }}
+              title="Fullscreen"
+            >
+              <Maximize className="w-5 h-5" />
+            </Button>
           </div>
         </div>
       </div>
